@@ -452,7 +452,6 @@ fun RdpAppScreen(
     val isTabletLayout = configuration.screenWidthDp >= 600
     val activeIndex = workspace.activeTabIndex
     val activeViewModel = workspace.activeViewModel()
-    var sidebarVisible by remember(isTabletLayout) { mutableStateOf(isTabletLayout) }
     // Keep the user's tab bar preference across Activity recreation and app restarts.
     val workspacePrefs = remember(context) {
         context.applicationContext.getSharedPreferences("rdp_prefs", Context.MODE_PRIVATE)
@@ -489,20 +488,6 @@ fun RdpAppScreen(
             .fillMaxSize()
             .background(Color(0xFF0F1219))
     ) {
-        if (isTabletLayout && sidebarVisible) {
-            ConnectionsSidebar(
-                workspace = workspace,
-                activeViewModel = activeViewModel,
-                onConnect = onConnect
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .width(1.dp)
-                    .background(Color(0xFF334155))
-            )
-        }
-
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -512,7 +497,6 @@ fun RdpAppScreen(
                 WorkspaceTabBar(
                     workspace = workspace,
                     isTabletLayout = isTabletLayout,
-                    onToggleSidebar = { sidebarVisible = !sidebarVisible },
                     onHideTabBar = toggleTabBar
                 )
             }
@@ -808,7 +792,6 @@ private fun SavedConnectionEditor(
 private fun WorkspaceTabBar(
     workspace: RdpWorkspaceViewModel,
     isTabletLayout: Boolean,
-    onToggleSidebar: () -> Unit,
     onHideTabBar: () -> Unit
 ) {
     val context = LocalContext.current
@@ -826,16 +809,6 @@ private fun WorkspaceTabBar(
             .padding(horizontal = if (isTabletLayout) 12.dp else 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (isTabletLayout) {
-            IconButton(
-                onClick = onToggleSidebar,
-                modifier = Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF263548))
-            ) {
-                Icon(Icons.Default.Menu, contentDescription = "Toggle connections sidebar", tint = Color(0xFFCBD5E1))
-            }
-            Spacer(Modifier.width(8.dp))
-        }
-
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -1514,7 +1487,8 @@ fun ConnectingScreen(viewModel: RdpViewModel) {
 suspend fun PointerInputScope.detectPinchZoomPan(
     onZoom: (zoom: Float) -> Unit,
     onScroll: (pan: Offset) -> Unit,
-    onTwoFingerTap: () -> Unit
+    onTwoFingerTap: () -> Unit,
+    panAlongWithZoom: Boolean = false
 ) {
     awaitEachGesture {
         var pastTouchSlop = false
@@ -1567,6 +1541,10 @@ suspend fun PointerInputScope.detectPinchZoomPan(
                     if (pastTouchSlop) {
                         if (abs(1f - zoomChange) > 0.01f) {
                             onZoom(zoomChange)
+                            // In view-pan mode, a pinch may also translate the image.
+                            if (panAlongWithZoom && panChange != Offset.Zero) {
+                                onScroll(panChange)
+                            }
                         } else if (panChange != Offset.Zero) {
                             onScroll(panChange)
                         }
@@ -1909,6 +1887,8 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
     var keyboardInput by remember { mutableStateOf("") }
     var showKeyboardInput by remember { mutableStateOf(false) }
     var mouseMode by remember { mutableStateOf(MouseMode.CURSOR) }
+    // Separate viewport manipulation from the remote mouse modes.
+    var isPanMode by remember { mutableStateOf(false) }
     var scale by remember { mutableStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     
@@ -2235,76 +2215,45 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                             true
                         }
                     }
-                    .pointerInput(Unit) {
-                        val followCursor = {
-                            val fitScale = minOf(size.width / viewModel.screenWidth.toFloat(), size.height / viewModel.screenHeight.toFloat())
-                            val drawWidth = viewModel.screenWidth * fitScale
-                            val drawHeight = viewModel.screenHeight * fitScale
-                            val drawLeft = (size.width - drawWidth) / 2f
-                            val drawTop = if (isPortrait && isKeyboardOpened) (if (isToolbarVisible) toolbarHeightPx else 0f) else (size.height - drawHeight) / 2f
-                            val pivotX = size.width / 2f
-                            val pivotY = if (isPortrait && isKeyboardOpened) drawTop else size.height / 2f
-                            val cursorCanvasX = drawLeft + (cursorX / viewModel.screenWidth.toFloat()) * drawWidth
-                            val cursorCanvasY = drawTop + (cursorY / viewModel.screenHeight.toFloat()) * drawHeight
-                            val cursorScreenX = (cursorCanvasX - pivotX) * scale + pivotX + offset.x
-                            val cursorScreenY = (cursorCanvasY - pivotY) * scale + pivotY + offset.y
-                            val margin = 140f
-                            val maxOffsetX = ((drawWidth * scale) - size.width).coerceAtLeast(0f) / 2f
-                            val maxOffsetY = ((drawHeight * scale) - size.height).coerceAtLeast(0f) / 2f
-                            var nextOffsetX = offset.x
-                            var nextOffsetY = offset.y
-
-                            if (cursorScreenX < margin) nextOffsetX += (margin - cursorScreenX) * 0.45f
-                            if (cursorScreenX > size.width - margin) nextOffsetX -= (cursorScreenX - (size.width - margin)) * 0.45f
-                            if (cursorScreenY < margin) nextOffsetY += (margin - cursorScreenY) * 0.45f
-                            if (cursorScreenY > size.height - margin) nextOffsetY -= (cursorScreenY - (size.height - margin)) * 0.45f
-
-                            smoothOffsetTo(Offset(
-                                nextOffsetX.coerceIn(-maxOffsetX, maxOffsetX),
-                                nextOffsetY.coerceIn(-maxOffsetY, maxOffsetY)
-                            ))
-                        }
-
+                    .pointerInput(isPanMode) {
+                        // Keep pinch zoom/remote-wheel gestures separate from single-finger
+                        // mouse gestures. In PAN mode two fingers translate the viewport.
                         detectPinchZoomPan(
                             onZoom = { zoom ->
-                            scale = (scale * zoom).coerceIn(0.2f, 5f)
-
-                            val fitScale = minOf(size.width / viewModel.screenWidth.toFloat(), size.height / viewModel.screenHeight.toFloat())
-                            val drawWidth = viewModel.screenWidth * fitScale
-                            val drawHeight = viewModel.screenHeight * fitScale
-
-                            val maxOffsetX = ((drawWidth * scale) - size.width).coerceAtLeast(0f) / 2f
-                            val maxOffsetY = ((drawHeight * scale) - size.height).coerceAtLeast(0f) / 2f
-                            
-                            offset = Offset(
-                                offset.x.coerceIn(-maxOffsetX, maxOffsetX),
-                                offset.y.coerceIn(-maxOffsetY, maxOffsetY)
-                            )
-                            followCursor()
+                                // Preserve the user's translation when zoomed out or with IME open.
+                                scale = (scale * zoom).coerceIn(0.2f, 5f)
                             },
                             onScroll = { pan ->
-                                pendingWheelDeltaY += pan.y
-                                val wheelStep = 6f
-                                while (abs(pendingWheelDeltaY) >= wheelStep) {
-                                    val direction = if (pendingWheelDeltaY > 0f) 1 else -1
-                                    pendingWheelDeltaY -= direction * wheelStep
-                                    RdpClient.sendMouseWheelEvent(cursorX.roundToInt(), cursorY.roundToInt(), direction * 120)
-                                }
+                                if (isPanMode) {
+                                    // Viewport movement must not issue remote wheel events.
+                                    offset += pan
+                                } else {
+                                    pendingWheelDeltaY += pan.y
+                                    val wheelStep = 6f
+                                    while (abs(pendingWheelDeltaY) >= wheelStep) {
+                                        val direction = if (pendingWheelDeltaY > 0f) 1 else -1
+                                        pendingWheelDeltaY -= direction * wheelStep
+                                        RdpClient.sendMouseWheelEvent(cursorX.roundToInt(), cursorY.roundToInt(), direction * 120)
+                                    }
 
-                                pendingWheelDeltaX += pan.x
-                                while (abs(pendingWheelDeltaX) >= wheelStep) {
-                                    val direction = if (pendingWheelDeltaX > 0f) 1 else -1
-                                    pendingWheelDeltaX -= direction * wheelStep
-                                    RdpClient.sendMouseHorizontalWheelEvent(cursorX.roundToInt(), cursorY.roundToInt(), direction * 120)
+                                    pendingWheelDeltaX += pan.x
+                                    while (abs(pendingWheelDeltaX) >= wheelStep) {
+                                        val direction = if (pendingWheelDeltaX > 0f) 1 else -1
+                                        pendingWheelDeltaX -= direction * wheelStep
+                                        RdpClient.sendMouseHorizontalWheelEvent(cursorX.roundToInt(), cursorY.roundToInt(), direction * 120)
+                                    }
                                 }
                             },
                             onTwoFingerTap = {
-                                RdpClient.sendMouseEvent(cursorX.roundToInt(), cursorY.roundToInt(), 3) // Right Down
-                                RdpClient.sendMouseEvent(cursorX.roundToInt(), cursorY.roundToInt(), 4) // Right Up
-                            }
+                                if (!isPanMode) {
+                                    RdpClient.sendMouseEvent(cursorX.roundToInt(), cursorY.roundToInt(), 3) // Right Down
+                                    RdpClient.sendMouseEvent(cursorX.roundToInt(), cursorY.roundToInt(), 4) // Right Up
+                                }
+                            },
+                            panAlongWithZoom = isPanMode
                         )
                     }
-                    .pointerInput(mouseMode, scale) {
+                    .pointerInput(mouseMode, scale, isPanMode) {
                         val followCursor = {
                             val fitScale = minOf(size.width / viewModel.screenWidth.toFloat(), size.height / viewModel.screenHeight.toFloat())
                             val drawWidth = viewModel.screenWidth * fitScale
@@ -2318,8 +2267,6 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                             val cursorScreenX = (cursorCanvasX - pivotX) * scale + pivotX + offset.x
                             val cursorScreenY = (cursorCanvasY - pivotY) * scale + pivotY + offset.y
                             val margin = 140f
-                            val maxOffsetX = ((drawWidth * scale) - size.width).coerceAtLeast(0f) / 2f
-                            val maxOffsetY = ((drawHeight * scale) - size.height).coerceAtLeast(0f) / 2f
                             var nextOffsetX = offset.x
                             var nextOffsetY = offset.y
 
@@ -2328,10 +2275,8 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                             if (cursorScreenY < margin) nextOffsetY += (margin - cursorScreenY) * 0.45f
                             if (cursorScreenY > size.height - margin) nextOffsetY -= (cursorScreenY - (size.height - margin)) * 0.45f
 
-                            smoothOffsetTo(Offset(
-                                nextOffsetX.coerceIn(-maxOffsetX, maxOffsetX),
-                                nextOffsetY.coerceIn(-maxOffsetY, maxOffsetY)
-                            ))
+                            // Free translation must also work when the remote is smaller than the viewport.
+                            smoothOffsetTo(Offset(nextOffsetX, nextOffsetY))
                         }
 
                         val mapOffsetToRdp = { tapOffset: Offset, sizeWidth: Float, sizeHeight: Float ->
@@ -2355,6 +2300,7 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                             Offset(rx, ry)
                         }
 
+                        if (!isPanMode) {
                         detectImmediateTapGestures(
                             onTap = { tapOffset ->
                                 val rdpPos = if (mouseMode == MouseMode.CURSOR) {
@@ -2429,8 +2375,9 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                                 initialCursorY = cursorY
                             }
                         )
+                        }
                     }
-                    .pointerInput(mouseMode, scale) {
+                    .pointerInput(mouseMode, scale, isPanMode) {
                         val followCursor = {
                             val fitScale = minOf(size.width / viewModel.screenWidth.toFloat(), size.height / viewModel.screenHeight.toFloat())
                             val drawWidth = viewModel.screenWidth * fitScale
@@ -2444,8 +2391,6 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                             val cursorScreenX = (cursorCanvasX - pivotX) * scale + pivotX + offset.x
                             val cursorScreenY = (cursorCanvasY - pivotY) * scale + pivotY + offset.y
                             val margin = 140f
-                            val maxOffsetX = ((drawWidth * scale) - size.width).coerceAtLeast(0f) / 2f
-                            val maxOffsetY = ((drawHeight * scale) - size.height).coerceAtLeast(0f) / 2f
                             var nextOffsetX = offset.x
                             var nextOffsetY = offset.y
 
@@ -2454,10 +2399,8 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                             if (cursorScreenY < margin) nextOffsetY += (margin - cursorScreenY) * 0.45f
                             if (cursorScreenY > size.height - margin) nextOffsetY -= (cursorScreenY - (size.height - margin)) * 0.45f
 
-                            smoothOffsetTo(Offset(
-                                nextOffsetX.coerceIn(-maxOffsetX, maxOffsetX),
-                                nextOffsetY.coerceIn(-maxOffsetY, maxOffsetY)
-                            ))
+                            // Free translation must also work when the remote is smaller than the viewport.
+                            smoothOffsetTo(Offset(nextOffsetX, nextOffsetY))
                         }
 
                         val mapOffsetToRdp = { tapOffset: Offset, sizeWidth: Float, sizeHeight: Float ->
@@ -2483,7 +2426,7 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
 
                         detectSingleFingerDragGestures(
                             onDragStart = { startOffset ->
-                                if (!isMouseHeld) {
+                                if (!isPanMode && !isMouseHeld) {
                                     val rdpPos = if (mouseMode == MouseMode.CURSOR) {
                                         Offset(cursorX, cursorY)
                                     } else {
@@ -2511,8 +2454,12 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                                     RdpClient.sendMouseEvent(lastMouseX, lastMouseY, 2) // Left Up
                                 }
                             },
-                            onDrag = { change, _ ->
-                                if (!isMouseHeld) {
+                            onDrag = { change, dragAmount ->
+                                if (isPanMode) {
+                                    // Drag the rendered viewport, not the remote mouse pointer.
+                                    offset += dragAmount
+                                    change.consume()
+                                } else if (!isMouseHeld) {
                                     val rdpPos = if (mouseMode == MouseMode.CURSOR) {
                                         val fitScale = minOf(size.width / viewModel.screenWidth.toFloat(), size.height / viewModel.screenHeight.toFloat())
                                         val sensitivity = 1.2f / (fitScale * scale)
@@ -2712,6 +2659,7 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                     
                     Button(
                         onClick = {
+                            isPanMode = false
                             mouseMode = when (mouseMode) {
                                 MouseMode.MOVE -> MouseMode.DRAG
                                 MouseMode.DRAG -> MouseMode.CURSOR
@@ -2737,44 +2685,88 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                         )
                     }
 
-                    Spacer(modifier = Modifier.width(8.dp))
-
+                    // A dedicated toggle makes it easy to pan, then return to the same mouse mode.
                     Button(
                         onClick = {
-                            if (!isHoverThrottleEnabled) {
-                                isHoverThrottleEnabled = true
-                                hoverIntervalMs = 50L
-                            } else {
-                                when (hoverIntervalMs) {
-                                    50L -> hoverIntervalMs = 100L
-                                    100L -> hoverIntervalMs = 250L
-                                    250L -> hoverIntervalMs = 500L
-                                    500L -> hoverIntervalMs = 1000L
-                                    else -> {
-                                        isHoverThrottleEnabled = false
-                                        hoverIntervalMs = 1000L
-                                    }
-                                }
-                            }
-                            sharedPrefs.edit().apply {
-                                putBoolean("isHoverThrottleEnabled", isHoverThrottleEnabled)
-                                putLong("hoverIntervalMs", hoverIntervalMs)
-                                apply()
+                            isPanMode = !isPanMode
+                            if (isPanMode && isMouseHeld) {
+                                RdpClient.sendMouseEvent(cursorX.roundToInt(), cursorY.roundToInt(), 2)
+                                isMouseHeld = false
                             }
                         },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                         shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isHoverThrottleEnabled) Color(0xFF334155) else Color.Transparent
+                            containerColor = if (isPanMode) MaterialTheme.colorScheme.primary else Color(0xFF334155)
                         ),
                         modifier = Modifier.height(32.dp),
                     ) {
                         Text(
-                            text = if (isHoverThrottleEnabled) "${hoverIntervalMs}ms" else "Realtime",
-                            color = if (isHoverThrottleEnabled) Color(0xFF38BDF8) else Color.Gray,
+                            "Pan",
+                            color = if (isPanMode) Color.Black else Color.White,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
+                    }
+
+                    if (isPanMode) {
+                        // One tap restores the original centered, fit-to-screen viewport.
+                        IconButton(
+                            onClick = {
+                                scale = 1f
+                                offset = Offset.Zero
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Reset remote view position and zoom",
+                                tint = Color.White,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+
+                    if (!isPanMode) {
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        Button(
+                            onClick = {
+                                if (!isHoverThrottleEnabled) {
+                                    isHoverThrottleEnabled = true
+                                    hoverIntervalMs = 50L
+                                } else {
+                                    when (hoverIntervalMs) {
+                                        50L -> hoverIntervalMs = 100L
+                                        100L -> hoverIntervalMs = 250L
+                                        250L -> hoverIntervalMs = 500L
+                                        500L -> hoverIntervalMs = 1000L
+                                        else -> {
+                                            isHoverThrottleEnabled = false
+                                            hoverIntervalMs = 1000L
+                                        }
+                                    }
+                                }
+                                sharedPrefs.edit().apply {
+                                    putBoolean("isHoverThrottleEnabled", isHoverThrottleEnabled)
+                                    putLong("hoverIntervalMs", hoverIntervalMs)
+                                    apply()
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            shape = RoundedCornerShape(6.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isHoverThrottleEnabled) Color(0xFF334155) else Color.Transparent
+                            ),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Text(
+                                text = if (isHoverThrottleEnabled) "${hoverIntervalMs}ms" else "Realtime",
+                                color = if (isHoverThrottleEnabled) Color(0xFF38BDF8) else Color.Gray,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
 
