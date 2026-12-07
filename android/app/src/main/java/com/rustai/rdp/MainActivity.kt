@@ -93,6 +93,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -797,16 +799,17 @@ private fun WorkspaceTabBar(
     val context = LocalContext.current
     val density = LocalDensity.current
     var pendingCloseIndex by remember { mutableStateOf<Int?>(null) }
-    val tabHeight = if (isTabletLayout) 64.dp else 60.dp
-    val tabWidth = if (isTabletLayout) 190.dp else 150.dp
-    val dragStepPx = with(density) { (tabWidth + 6.dp).toPx() * 0.5f }
+    // One line of content, with no fixed tab width or hostname truncation.
+    val tabHeight = 40.dp
+    val tabWidthsPx = remember { mutableStateMapOf<Long, Int>() }
+    val tabSpacingPx = with(density) { 6.dp.toPx() }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(tabHeight)
             .background(Color(0xFF111827))
-            .padding(horizontal = if (isTabletLayout) 12.dp else 6.dp, vertical = 6.dp),
+            .padding(horizontal = if (isTabletLayout) 10.dp else 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
@@ -841,124 +844,132 @@ private fun WorkspaceTabBar(
                     ConnectionState.IDLE -> "Disconnected"
                 }
 
-                Row(
-                    modifier = Modifier
-                        .padding(end = 6.dp)
-                        .width(tabWidth)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (selected) Color(0xFF263548) else Color(0xFF1B2230))
-                        .border(
-                            width = if (selected) 1.dp else 0.dp,
-                            color = if (selected) Color(0xFF66FCF1).copy(alpha = 0.65f) else Color.Transparent,
-                            shape = RoundedCornerShape(9.dp)
-                        )
-                        .pointerInput(tab.id, workspace.tabs.size) {
-                            var currentIndex = workspace.tabs.indexOfFirst { it.id == tab.id }
-                            var accumulatedDrag = 0f
-                            detectDragGesturesAfterLongPress(
-                                onDragStart = {
-                                    currentIndex = workspace.tabs.indexOfFirst { it.id == tab.id }
-                                    accumulatedDrag = 0f
-                                },
-                                onDrag = { change, dragAmount ->
-                                    accumulatedDrag += dragAmount.x
-                                    while (abs(accumulatedDrag) >= dragStepPx && currentIndex >= 0) {
-                                        val direction = if (accumulatedDrag > 0f) 1 else -1
-                                        val targetIndex = (currentIndex + direction).coerceIn(0, workspace.tabs.lastIndex)
-                                        if (targetIndex == currentIndex) {
-                                            accumulatedDrag = 0f
-                                            break
+                key(tab.id) {
+                    Row(
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .height(32.dp)
+                            .widthIn(min = 96.dp)
+                            .onSizeChanged { tabWidthsPx[tab.id] = it.width }
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) Color(0xFF263548) else Color(0xFF1B2230))
+                            .border(
+                                width = if (selected) 1.dp else 0.dp,
+                                color = if (selected) Color(0xFF66FCF1).copy(alpha = 0.65f) else Color.Transparent,
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .pointerInput(tab.id, workspace.tabs.size) {
+                                var currentIndex = workspace.tabs.indexOfFirst { it.id == tab.id }
+                                var accumulatedDrag = 0f
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = {
+                                        currentIndex = workspace.tabs.indexOfFirst { it.id == tab.id }
+                                        accumulatedDrag = 0f
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        accumulatedDrag += dragAmount.x
+                                        // Tab widths vary with their complete host:port labels.
+                                        // Use the two neighboring measured widths when reordering.
+                                        while (currentIndex >= 0 && currentIndex < workspace.tabs.size) {
+                                            val direction = if (accumulatedDrag > 0f) 1 else -1
+                                            val targetIndex = currentIndex + direction
+                                            if (targetIndex !in workspace.tabs.indices) break
+                                            val currentTabId = workspace.tabs[currentIndex].id
+                                            val neighborTabId = workspace.tabs[targetIndex].id
+                                            val currentWidth = (tabWidthsPx[currentTabId] ?: 96).toFloat()
+                                            val neighborWidth = (tabWidthsPx[neighborTabId] ?: 96).toFloat()
+                                            val dragStepPx = (currentWidth + neighborWidth) * 0.25f + tabSpacingPx
+                                            if (abs(accumulatedDrag) < dragStepPx) break
+                                            workspace.moveTab(context, currentIndex, targetIndex)
+                                            currentIndex = targetIndex
+                                            accumulatedDrag -= direction * dragStepPx
                                         }
-                                        workspace.moveTab(context, currentIndex, targetIndex)
-                                        currentIndex = targetIndex
-                                        accumulatedDrag -= direction * dragStepPx
+                                        change.consume()
                                     }
-                                    change.consume()
-                                }
-                            )
-                        }
-                        .clickable { workspace.selectTab(context, index) }
-                        .padding(start = 10.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(modifier = Modifier.size(8.dp).background(statusColor, CircleShape))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = tabHostLabel,
-                                modifier = Modifier.weight(1f, fill = false),
-                                color = if (selected) Color.White else Color(0xFFCBD5E1),
-                                fontSize = if (isTabletLayout) 13.sp else 12.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            // The port stays visible even when a long hostname is truncated.
-                            if (tabHost.isNotBlank()) {
-                                Text(
-                                    text = ":$tabPort",
-                                    color = if (selected) Color.White else Color(0xFFCBD5E1),
-                                    fontSize = if (isTabletLayout) 12.sp else 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1
                                 )
                             }
-                        }
-                        Text(
-                            text = statusLabel,
-                            color = if (selected) Color(0xFF94A3B8) else Color(0xFF64748B),
-                            fontSize = 10.sp,
-                            maxLines = 1
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            if (viewModel.connectionState == ConnectionState.CONNECTED ||
-                                viewModel.connectionState == ConnectionState.CONNECTING
-                            ) {
-                                pendingCloseIndex = workspace.tabs.indexOfFirst { it.id == tab.id }
-                            } else {
-                                workspace.closeTab(context, workspace.tabs.indexOfFirst { it.id == tab.id })
-                            }
-                        },
-                        modifier = Modifier.size(30.dp)
+                            .clickable { workspace.selectTab(context, index) }
+                            .padding(start = 10.dp, end = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close tab",
-                            tint = if (selected) Color(0xFFCBD5E1) else Color(0xFF64748B),
-                            modifier = Modifier.size(15.dp)
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(statusColor, CircleShape)
+                                .semantics { contentDescription = statusLabel }
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (tabHost.isBlank()) tabHostLabel else "$tabHostLabel:$tabPort",
+                            color = if (selected) Color.White else Color(0xFFCBD5E1),
+                            fontSize = if (isTabletLayout) 13.sp else 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Visible
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    val closeIndex = workspace.tabs.indexOfFirst { it.id == tab.id }
+                                    if (closeIndex >= 0) {
+                                        if (viewModel.connectionState == ConnectionState.CONNECTED ||
+                                            viewModel.connectionState == ConnectionState.CONNECTING
+                                        ) {
+                                            pendingCloseIndex = closeIndex
+                                        } else {
+                                            workspace.closeTab(context, closeIndex)
+                                        }
+                                    }
+                                }
+                                .semantics { contentDescription = "Close tab" },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = null,
+                                tint = if (selected) Color(0xFFCBD5E1) else Color(0xFF64748B),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.width(6.dp))
-        IconButton(
-            onClick = { workspace.addTab(context) },
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(
             modifier = Modifier
-                .size(if (isTabletLayout) 42.dp else 36.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .size(32.dp)
+                .clip(RoundedCornerShape(8.dp))
                 .background(Color(0xFF263548))
+                .clickable { workspace.addTab(context) },
+            contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Default.Add, contentDescription = "New connection tab", tint = Color(0xFF66FCF1))
+            Icon(
+                Icons.Default.Add,
+                contentDescription = "New connection tab",
+                tint = Color(0xFF66FCF1),
+                modifier = Modifier.size(19.dp)
+            )
         }
-        // Keep the add and collapse actions visually distinct and easy to tap.
-        Spacer(modifier = Modifier.width(14.dp))
-        IconButton(
-            onClick = onHideTabBar,
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(
             modifier = Modifier
-                .size(if (isTabletLayout) 42.dp else 36.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .size(32.dp)
+                .clip(RoundedCornerShape(8.dp))
                 .background(Color(0xFF263548))
+                .clickable(onClick = onHideTabBar),
+            contentAlignment = Alignment.Center
         ) {
             Icon(
                 Icons.Default.KeyboardArrowUp,
                 contentDescription = "Hide tab bar",
-                tint = Color(0xFFCBD5E1)
+                tint = Color(0xFFCBD5E1),
+                modifier = Modifier.size(19.dp)
             )
         }
     }
@@ -1881,6 +1892,71 @@ fun KeyboardModifierButton(
     }
 }
 
+@Composable
+private fun RemoteToolbarTextAction(
+    label: String,
+    onClick: () -> Unit,
+    selected: Boolean = false,
+    tint: Color = Color.White
+) {
+    Box(
+        modifier = Modifier
+            .height(32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primary else Color(0xFF263548))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color(0xFF0F1219) else tint,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun RemoteToolbarSquareAction(
+    description: String,
+    onClick: () -> Unit,
+    selected: Boolean = false,
+    danger: Boolean = false,
+    label: String? = null,
+    icon: ImageVector? = null
+) {
+    val background = when {
+        danger -> Color(0xFFDC2626)
+        selected -> MaterialTheme.colorScheme.primary
+        else -> Color(0xFF263548)
+    }
+    val foreground = if (selected && !danger) Color(0xFF0F1219) else Color.White
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(background)
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = foreground, modifier = Modifier.size(18.dp))
+        } else {
+            Text(
+                text = label.orEmpty(),
+                color = foreground,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun RdpSessionScreen(viewModel: RdpViewModel) {
@@ -2018,7 +2094,7 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
 
     val isKeyboardOpened = isAnyKeyboardActive || isImeVisible
     val density = LocalDensity.current
-    val toolbarHeightPx = with(density) { 48.dp.toPx() }
+    val toolbarHeightPx = with(density) { 44.dp.toPx() }
     val configuration = LocalConfiguration.current
     val isPortrait = configuration.orientation == Configuration.ORIENTATION_PORTRAIT
 
@@ -2610,54 +2686,63 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
             }
         }
 
-        // Overlay Toolbar
+        // Keep all toolbar controls one consistent 32dp high. The keyboard actions
+        // stay visible; mouse/view options scroll independently on narrow screens.
         if (isToolbarVisible) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0x990F1219))
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .height(44.dp)
+                    .background(Color(0xCC0F1219))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(start = 8.dp)
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { isToolbarVisible = false }
+                        .semantics { contentDescription = "Hide remote toolbar" },
+                    contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(16.dp)
-                            .background(Color(0xFF10B981), shape = CircleShape)
-                            .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape)
-                            .clickable { isToolbarVisible = false }
+                            .size(11.dp)
+                            .background(Color(0xFF10B981), CircleShape)
+                            .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape)
                     )
+                }
 
-                    Spacer(modifier = Modifier.width(16.dp))
-
-                    // Disconnect icon button (Moved to left)
-                    IconButton(
-                        onClick = {
-                            releaseAllModifiers()
-                            if (viewModel.sessionId != 0L) {
-                                RdpClient.disconnectSession(viewModel.sessionId)
-                                viewModel.sessionId = 0L
-                            }
-                            viewModel.onStateChanged(0, "Disconnected")
-                        },
-                        colors = IconButtonDefaults.iconButtonColors(containerColor = Color(0xFFEF4444)),
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Disconnect",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
+                Spacer(Modifier.width(4.dp))
+                RemoteToolbarSquareAction(
+                    description = "Disconnect",
+                    danger = true,
+                    icon = Icons.Default.Close,
+                    onClick = {
+                        releaseAllModifiers()
+                        if (viewModel.sessionId != 0L) {
+                            RdpClient.disconnectSession(viewModel.sessionId)
+                            viewModel.sessionId = 0L
+                        }
+                        viewModel.onStateChanged(0, "Disconnected")
                     }
+                )
 
-                    Spacer(modifier = Modifier.width(16.dp))
-                    
-                    Button(
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RemoteToolbarTextAction(
+                        label = when (mouseMode) {
+                            MouseMode.MOVE -> "Hover"
+                            MouseMode.DRAG -> "Drag"
+                            MouseMode.CURSOR -> "Cursor"
+                        },
+                        tint = MaterialTheme.colorScheme.primary,
                         onClick = {
                             isPanMode = false
                             mouseMode = when (mouseMode) {
@@ -2665,72 +2750,34 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                                 MouseMode.DRAG -> MouseMode.CURSOR
                                 MouseMode.CURSOR -> MouseMode.MOVE
                             }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        shape = RoundedCornerShape(6.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.Transparent
-                        ),
-                        modifier = Modifier.height(32.dp),
-                    ) {
-                        Text(
-                            text = when (mouseMode) { 
-                                MouseMode.MOVE -> "Hover"
-                                MouseMode.DRAG -> "Drag"
-                                MouseMode.CURSOR -> "Cursor"
-                            },
-                            color = MaterialTheme.colorScheme.primary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                        }
+                    )
 
-                    // A dedicated toggle makes it easy to pan, then return to the same mouse mode.
-                    Button(
+                    RemoteToolbarTextAction(
+                        label = "Pan",
+                        selected = isPanMode,
                         onClick = {
                             isPanMode = !isPanMode
                             if (isPanMode && isMouseHeld) {
                                 RdpClient.sendMouseEvent(cursorX.roundToInt(), cursorY.roundToInt(), 2)
                                 isMouseHeld = false
                             }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        shape = RoundedCornerShape(6.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isPanMode) MaterialTheme.colorScheme.primary else Color(0xFF334155)
-                        ),
-                        modifier = Modifier.height(32.dp),
-                    ) {
-                        Text(
-                            "Pan",
-                            color = if (isPanMode) Color.Black else Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                        }
+                    )
 
                     if (isPanMode) {
-                        // One tap restores the original centered, fit-to-screen viewport.
-                        IconButton(
+                        RemoteToolbarSquareAction(
+                            description = "Reset remote view position and zoom",
+                            icon = Icons.Default.Refresh,
                             onClick = {
                                 scale = 1f
                                 offset = Offset.Zero
-                            },
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Reset remote view position and zoom",
-                                tint = Color.White,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-
-                    if (!isPanMode) {
-                        Spacer(modifier = Modifier.width(8.dp))
-
-                        Button(
+                            }
+                        )
+                    } else {
+                        RemoteToolbarTextAction(
+                            label = if (isHoverThrottleEnabled) "${hoverIntervalMs}ms" else "Realtime",
+                            tint = if (isHoverThrottleEnabled) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
                             onClick = {
                                 if (!isHoverThrottleEnabled) {
                                     isHoverThrottleEnabled = true
@@ -2752,107 +2799,54 @@ fun RdpSessionScreen(viewModel: RdpViewModel) {
                                     putLong("hoverIntervalMs", hoverIntervalMs)
                                     apply()
                                 }
-                            },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            shape = RoundedCornerShape(6.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isHoverThrottleEnabled) Color(0xFF334155) else Color.Transparent
-                            ),
-                            modifier = Modifier.height(32.dp),
-                        ) {
-                            Text(
-                                text = if (isHoverThrottleEnabled) "${hoverIntervalMs}ms" else "Realtime",
-                                color = if (isHoverThrottleEnabled) Color(0xFF38BDF8) else Color.Gray,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                            }
+                        )
                     }
                 }
 
+                Spacer(Modifier.width(8.dp))
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(end = 8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Realtime Keyboard Toggle
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .padding(end = 6.dp)
-                            .background(
-                                color = if (isRealtimeKeyboardActive) MaterialTheme.colorScheme.primary else Color(0xFF334155),
-                                shape = CircleShape
-                            )
-                            .clickable {
-                                isRealtimeKeyboardActive = !isRealtimeKeyboardActive
-                                if (isRealtimeKeyboardActive) {
-                                    showKeyboardInput = false
-                                    showFullKeyboard = false
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "A1",
-                            color = if (isRealtimeKeyboardActive) Color.Black else Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    // Standard Keyboard Toggle (Original Input Panel)
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .padding(end = 6.dp)
-                            .background(
-                                color = if (showKeyboardInput) MaterialTheme.colorScheme.primary else Color(0xFF334155),
-                                shape = CircleShape
-                            )
-                            .clickable {
-                                showKeyboardInput = !showKeyboardInput 
-                                if (showKeyboardInput) {
-                                    isRealtimeKeyboardActive = false
-                                    showFullKeyboard = false
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Input Panel",
-                            tint = if (showKeyboardInput) Color.Black else Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // Full Keyboard Toggle
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .padding(end = 6.dp)
-                        .background(
-                            color = if (showFullKeyboard) MaterialTheme.colorScheme.primary else Color(0xFF334155),
-                            shape = CircleShape
-                        )
-                        .clickable {
-                            showFullKeyboard = !showFullKeyboard 
+                    RemoteToolbarSquareAction(
+                        description = "Realtime keyboard",
+                        label = "A1",
+                        selected = isRealtimeKeyboardActive,
+                        onClick = {
+                            isRealtimeKeyboardActive = !isRealtimeKeyboardActive
+                            if (isRealtimeKeyboardActive) {
+                                showKeyboardInput = false
+                                showFullKeyboard = false
+                            }
+                        }
+                    )
+                    RemoteToolbarSquareAction(
+                        description = "Input panel",
+                        icon = Icons.AutoMirrored.Filled.Send,
+                        selected = showKeyboardInput,
+                        onClick = {
+                            showKeyboardInput = !showKeyboardInput
+                            if (showKeyboardInput) {
+                                isRealtimeKeyboardActive = false
+                                showFullKeyboard = false
+                            }
+                        }
+                    )
+                    RemoteToolbarSquareAction(
+                        description = "Full keyboard",
+                        label = "KB",
+                        selected = showFullKeyboard,
+                        onClick = {
+                            showFullKeyboard = !showFullKeyboard
                             if (showFullKeyboard) {
                                 isRealtimeKeyboardActive = false
                                 showKeyboardInput = false
                             }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "KB",
-                        color = if (showFullKeyboard) Color.Black else Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        }
                     )
                 }
             }
-        }
         } else {
             // Minimized dot
             Box(
